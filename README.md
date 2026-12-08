@@ -62,6 +62,7 @@ scope.launch {
                     height = metadata.actualHeight / 2
                 )
                 .setBitrate(2_000_000)
+                .setMaxFrameRate(30) // optional, keeps all source frames by default
                 .setFastStart(true)
                 .allowSizeAdjustments(true)
                 .setEncoderSelectionMode(EncoderSelectionMode.TRY_ALL)

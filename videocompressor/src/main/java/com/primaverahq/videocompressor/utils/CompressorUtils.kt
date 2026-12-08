@@ -37,8 +37,8 @@ import kotlin.math.min
 
 internal object CompressorUtils {
 
-    // 1 second between I-frames
-    private const val I_FRAME_INTERVAL = 1
+    // Seconds between I-frames. Frequent key frames take bitrate away from the frames in between.
+    private const val I_FRAME_INTERVAL = 3
 
     /**
      * Setup movie with the height, width, and rotation values
@@ -102,10 +102,19 @@ internal object CompressorUtils {
         outputFormat.setInteger(MediaFormat.KEY_BIT_RATE, settings.bitrate)
         outputFormat.setInteger(
             MediaFormat.KEY_BITRATE_MODE,
-            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            // CBR starves the frames that follow a burst of motion, e.g. scrolling in a screen recording
+            if (capabilities.encoderCapabilities.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                )
+            ) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
         )
 
-        outputFormat.setInteger(MediaFormat.KEY_FRAME_RATE, getFrameRate(inputFormat))
+        val frameRate = getFrameRate(inputFormat)
+        outputFormat.setInteger(
+            MediaFormat.KEY_FRAME_RATE,
+            settings.maxFrameRate?.let { min(it, frameRate) } ?: frameRate
+        )
         outputFormat.setInteger(
             MediaFormat.KEY_I_FRAME_INTERVAL,
             getIFrameIntervalRate(inputFormat)

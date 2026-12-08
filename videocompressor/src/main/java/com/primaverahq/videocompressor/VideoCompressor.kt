@@ -37,6 +37,7 @@ import com.primaverahq.videocompressor.utils.CompressorUtils
 import com.primaverahq.videocompressor.utils.CompressorUtils.findTrack
 import com.primaverahq.videocompressor.utils.CompressorUtils.setUpMP4Movie
 import com.primaverahq.videocompressor.utils.FastStartOptimizer
+import com.primaverahq.videocompressor.utils.FrameLimiter
 import com.primaverahq.videocompressor.utils.getIntegerCompat
 import com.primaverahq.videocompressor.video.InputSurface
 import com.primaverahq.videocompressor.video.MP4Builder
@@ -135,6 +136,12 @@ class VideoCompressor private constructor(private val input: File) {
         extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
         val inputFormat = extractor.getTrackFormat(videoIndex)
+
+        val frameLimiter = settings.maxFrameRate?.let { frameRate ->
+            val timestamps = readTimestamps(extractor)
+            extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            FrameLimiter(timestamps, frameRate)
+        }
 
         val bufferInfo = MediaCodec.BufferInfo()
 
@@ -283,7 +290,8 @@ class VideoCompressor private constructor(private val input: File) {
                             throw RuntimeException("unexpected result from decoder.dequeueOutputBuffer: $decoderStatus")
 
                         else -> {
-                            val doRender = bufferInfo.size != 0
+                            val doRender = bufferInfo.size != 0 &&
+                                frameLimiter?.shouldKeep(bufferInfo.presentationTimeUs) != false
 
                             decoder.releaseOutputBuffer(decoderStatus, doRender)
                             if (doRender) {
@@ -324,6 +332,15 @@ class VideoCompressor private constructor(private val input: File) {
             outputSurface?.release()
         }
         extractor.unselectTrack(videoIndex)
+    }
+
+    private fun readTimestamps(extractor: MediaExtractor): LongArray {
+        val timestamps = ArrayList<Long>()
+        while (extractor.sampleTime >= 0) {
+            timestamps.add(extractor.sampleTime)
+            if (!extractor.advance()) break
+        }
+        return timestamps.toLongArray()
     }
 
     private suspend fun processOutputFile(
