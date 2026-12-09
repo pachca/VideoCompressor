@@ -27,6 +27,7 @@ import java.util.Base64
  * @property allowSizeAdjustments Whether minor size adjustments are allowed to maintain
  *                                codec requirements (default: true)
  * @property fastStartOnly Whether compression should be skipped in favor of fast-start processing
+ * @property maxFrameRate Upper limit for the output frame rate, or null to keep every source frame
  */
 class CompressionSettings private constructor(
     val width: Int,
@@ -35,7 +36,8 @@ class CompressionSettings private constructor(
     val fastStart: Boolean,
     val allowSizeAdjustments: Boolean,
     val encoderSelectionMode: EncoderSelectionMode,
-    val fastStartOnly: Boolean
+    val fastStartOnly: Boolean,
+    val maxFrameRate: Int?
 ) {
 
     @Deprecated(
@@ -64,6 +66,7 @@ class CompressionSettings private constructor(
         private var allowSizeAdjustments: Boolean = true
         private var encoderSelectionMode: EncoderSelectionMode = EncoderSelectionMode.DEFAULT
         private var fastStartOnly: Boolean = false
+        private var maxFrameRate: Int? = null
 
         /**
          * Sets the target dimensions for the compressed video.
@@ -170,6 +173,21 @@ class CompressionSettings private constructor(
         }
 
         /**
+         * Limits the output frame rate by dropping source frames.
+         *
+         * A frame that stays on screen for at least one output interval is always kept, so a
+         * variable frame rate source does not lose the picture it comes to rest on.
+         *
+         * @param frameRate Frames per second
+         * @return This builder instance for method chaining
+         * @throws IllegalArgumentException if frame rate is not positive
+         */
+        fun setMaxFrameRate(frameRate: Int) = apply {
+            require(frameRate > 0) { "Frame rate must be a positive value" }
+            maxFrameRate = frameRate
+        }
+
+        /**
          * Builds the [CompressionSettings] instance.
          *
          * @return The immutable compression settings
@@ -188,7 +206,8 @@ class CompressionSettings private constructor(
                 fastStart = fastStart || fastStartOnly,
                 allowSizeAdjustments = allowSizeAdjustments,
                 encoderSelectionMode = encoderSelectionMode,
-                fastStartOnly = fastStartOnly
+                fastStartOnly = fastStartOnly,
+                maxFrameRate = maxFrameRate
             )
         }
     }
