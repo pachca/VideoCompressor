@@ -38,7 +38,7 @@ import kotlin.math.min
 internal object CompressorUtils {
 
     // Seconds between I-frames. Frequent key frames take bitrate away from the frames in between.
-    private const val I_FRAME_INTERVAL = 3
+    private const val I_FRAME_INTERVAL = 1
 
     /**
      * Setup movie with the height, width, and rotation values
