@@ -23,6 +23,22 @@ class FrameLimiterTest {
     }
 
     @Test
+    fun `maintains the requested rate when source and output rates are not multiples`() {
+        for ((sourceRate, limit) in listOf(32 to 30, 100 to 30, 60 to 50, 60 to 24)) {
+            // Include the endpoint so the final frame falls on an output interval.
+            val source = LongArray(sourceRate * 10 + 1) { it * 1_000_000L / sourceRate }
+            val result = kept(source, limit)
+            assertEquals("$sourceRate fps to $limit fps", limit * 10 + 1, result.size)
+        }
+    }
+
+    @Test
+    fun `resumes at the limit without catching up after a pause`() {
+        val source = longArrayOf(0, 2_000_000, 2_011_111, 2_022_222, 2_033_333)
+        assertEquals(listOf(0L, 2_000_000L, 2_033_333L), kept(source))
+    }
+
+    @Test
     fun `keeps the frame motion comes to rest on`() {
         val source = longArrayOf(0, 11_111, 22_222, 2_000_000)
         assertEquals(listOf(0L, 22_222L, 2_000_000L), kept(source))

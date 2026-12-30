@@ -44,6 +44,8 @@ import com.primaverahq.videocompressor.video.MP4Builder
 import com.primaverahq.videocompressor.video.OutputSurface
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -76,6 +78,8 @@ class VideoCompressor private constructor(private val input: File) {
                 processOutputFile(settings, cache, output)
 
                 return@runAsResult
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 return@associate name to e
             }
@@ -334,10 +338,14 @@ class VideoCompressor private constructor(private val input: File) {
         extractor.unselectTrack(videoIndex)
     }
 
-    private fun readTimestamps(extractor: MediaExtractor): LongArray {
+    private suspend fun readTimestamps(extractor: MediaExtractor): LongArray {
+        val context = currentCoroutineContext()
         val timestamps = ArrayList<Long>()
-        while (extractor.sampleTime >= 0) {
-            timestamps.add(extractor.sampleTime)
+        while (true) {
+            context.ensureActive()
+            val timestamp = extractor.sampleTime
+            if (timestamp < 0) break
+            timestamps.add(timestamp)
             if (!extractor.advance()) break
         }
         return timestamps.toLongArray()

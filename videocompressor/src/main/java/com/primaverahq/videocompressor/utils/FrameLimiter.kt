@@ -10,23 +10,27 @@ package com.primaverahq.videocompressor.utils
 internal class FrameLimiter(sourceTimestamps: LongArray, maxFrameRate: Int) {
 
     private val timestamps = sourceTimestamps.sortedArray()
-    private val interval = 1_000_000L / maxFrameRate
-
-    // Source timestamps jitter, so a frame arriving slightly early still counts
-    private val minInterval = interval * 9 / 10
-    private var lastKept: Long? = null
+    private val intervalUs = 1_000_000.0 / maxFrameRate
+    private val jitterUs = intervalUs / 10
+    private var nextTargetUs: Double? = null
 
     fun shouldKeep(timestamp: Long): Boolean {
-        val previous = lastKept
-        val keep = previous == null || timestamp - previous >= minInterval || isHeld(timestamp)
-        if (keep) lastKept = timestamp
-        return keep
+        val target = nextTargetUs
+        nextTargetUs = when {
+            // Start a new schedule after a gap instead of catching up on missed frames.
+            target == null || timestamp >= target + intervalUs -> timestamp + intervalUs
+            // Advance from the target so timing errors do not accumulate.
+            timestamp >= target - jitterUs -> target + intervalUs
+            isHeld(timestamp) -> timestamp + intervalUs
+            else -> return false
+        }
+        return true
     }
 
     /** True for the last frame and for a frame followed by a pause: it is what the viewer sees. */
     private fun isHeld(timestamp: Long): Boolean {
         val found = timestamps.binarySearch(timestamp)
         val next = if (found >= 0) found + 1 else -found - 1
-        return next >= timestamps.size || timestamps[next] - timestamp >= interval
+        return next >= timestamps.size || timestamps[next] - timestamp >= intervalUs.toLong()
     }
 }

@@ -36,7 +36,7 @@ Add this to your app `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.github.pachca:VideoCompressor:v2.0.3")
+    implementation("com.github.pachca:VideoCompressor:v2.0.5")
 }
 ```
 
@@ -62,7 +62,6 @@ scope.launch {
                     height = metadata.actualHeight / 2
                 )
                 .setBitrate(2_000_000)
-                .setMaxFrameRate(30) // optional, keeps all source frames by default
                 .setFastStart(true)
                 .allowSizeAdjustments(true)
                 .setEncoderSelectionMode(EncoderSelectionMode.TRY_ALL)
@@ -71,6 +70,12 @@ scope.launch {
     )
 }
 ```
+
+### Frame rate limit (unreleased)
+
+When building from source, add `.setMaxFrameRate(30)` to the builder to limit the
+output to 30 fps. By default, the compressor keeps all source frames. With a limit,
+it still keeps the final frame and frames that remain visible for at least one output interval.
 
 ### Fast-start-only processing
 
