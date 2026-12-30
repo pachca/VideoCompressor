@@ -37,12 +37,15 @@ import com.primaverahq.videocompressor.utils.CompressorUtils
 import com.primaverahq.videocompressor.utils.CompressorUtils.findTrack
 import com.primaverahq.videocompressor.utils.CompressorUtils.setUpMP4Movie
 import com.primaverahq.videocompressor.utils.FastStartOptimizer
+import com.primaverahq.videocompressor.utils.FrameLimiter
 import com.primaverahq.videocompressor.utils.getIntegerCompat
 import com.primaverahq.videocompressor.video.InputSurface
 import com.primaverahq.videocompressor.video.MP4Builder
 import com.primaverahq.videocompressor.video.OutputSurface
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -75,6 +78,8 @@ class VideoCompressor private constructor(private val input: File) {
                 processOutputFile(settings, cache, output)
 
                 return@runAsResult
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 return@associate name to e
             }
@@ -135,6 +140,12 @@ class VideoCompressor private constructor(private val input: File) {
         extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
         val inputFormat = extractor.getTrackFormat(videoIndex)
+
+        val frameLimiter = settings.maxFrameRate?.let { frameRate ->
+            val timestamps = readTimestamps(extractor)
+            extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            FrameLimiter(timestamps, frameRate)
+        }
 
         val bufferInfo = MediaCodec.BufferInfo()
 
@@ -283,7 +294,8 @@ class VideoCompressor private constructor(private val input: File) {
                             throw RuntimeException("unexpected result from decoder.dequeueOutputBuffer: $decoderStatus")
 
                         else -> {
-                            val doRender = bufferInfo.size != 0
+                            val doRender = bufferInfo.size != 0 &&
+                                frameLimiter?.shouldKeep(bufferInfo.presentationTimeUs) != false
 
                             decoder.releaseOutputBuffer(decoderStatus, doRender)
                             if (doRender) {
@@ -324,6 +336,19 @@ class VideoCompressor private constructor(private val input: File) {
             outputSurface?.release()
         }
         extractor.unselectTrack(videoIndex)
+    }
+
+    private suspend fun readTimestamps(extractor: MediaExtractor): LongArray {
+        val context = currentCoroutineContext()
+        val timestamps = ArrayList<Long>()
+        while (true) {
+            context.ensureActive()
+            val timestamp = extractor.sampleTime
+            if (timestamp < 0) break
+            timestamps.add(timestamp)
+            if (!extractor.advance()) break
+        }
+        return timestamps.toLongArray()
     }
 
     private suspend fun processOutputFile(
