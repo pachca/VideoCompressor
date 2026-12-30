@@ -14,6 +14,7 @@ The API is inspired by Android
 
 - Compress video files using H.264 codecs
   via [MediaCodec](https://developer.android.com/reference/android/media/MediaCodec)
+- Trim video and limit the frame rate during compression
 - Optimize MP4 files for fast-start playback without compression
 - Inspect video metadata and apply settings before processing
 - Coroutines and cancellation
@@ -36,7 +37,7 @@ Add this to your app `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.github.pachca:VideoCompressor:v2.0.5")
+    implementation("com.github.pachca:VideoCompressor:v2.0.6")
 }
 ```
 
@@ -71,11 +72,32 @@ scope.launch {
 }
 ```
 
-### Frame rate limit (unreleased)
+### Trimming during compression
 
-When building from source, add `.setMaxFrameRate(30)` to the builder to limit the
-output to 30 fps. By default, the compressor keeps all source frames. With a limit,
-it still keeps the final frame and frames that remain visible for at least one output interval.
+Use `setTrimRange()` to compress a section of the input video. For example, return
+these settings from `onMetadataDecoded` to keep the clip from 5 to 15 seconds:
+
+```kotlin
+CompressionSettings.Builder()
+    .setTargetSize(1280, 720)
+    .setTrimRange(startMs = 5_000, endMs = 15_000)
+    .setMaxFrameRate(30)
+    .build()
+```
+
+Both times are in milliseconds. The start is inclusive and the end is exclusive.
+Omit `startMs` to start at zero, or omit `endMs` to keep the rest of the video.
+If `endMs` exceeds the video duration, the clip ends with the video.
+`metadata.durationMs` reports the input duration when available, or `null` otherwise.
+
+Audio is copied at packet boundaries. Trimming works with `setFastStart(true)`
+and cannot be combined with `setFastStartOnly(true)`.
+
+### Frame rate limit
+
+Add `.setMaxFrameRate(30)` to the builder to limit the output to 30 fps. By default,
+the compressor keeps all source frames in the selected range. With a limit, it still
+keeps the final frame and frames that remain visible for at least one output interval.
 
 ### Fast-start-only processing
 

@@ -26,12 +26,15 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import com.coremedia.iso.boxes.*
 import com.googlecode.mp4parser.util.Matrix
+import java.io.Closeable
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.*
 
-class MP4Builder {
+class MP4Builder internal constructor(private val clipDurationUs: Long?) : Closeable {
+
+    constructor() : this(null)
 
     private lateinit var mdat: Mdat
     private lateinit var currentMp4Movie: Mp4Movie
@@ -126,10 +129,15 @@ class MP4Builder {
     }
 
     fun addTrack(mediaFormat: MediaFormat, isAudio: Boolean): Int =
-        currentMp4Movie.addTrack(mediaFormat, isAudio)
+        currentMp4Movie.addTrack(mediaFormat, isAudio, isTrimmed = clipDurationUs != null)
 
     @Throws(Exception::class)
     fun finishMovie() {
+        clipDurationUs?.let { duration ->
+            val tracks = currentMp4Movie.getTracks()
+            check(tracks.any { !it.isAudio() }) { "No video in the selected interval" }
+            tracks.forEach { it.finishClip(duration) }
+        }
         if (mdat.getContentSize() != 0L) {
             flushCurrentMdat()
         }
@@ -147,7 +155,10 @@ class MP4Builder {
         moov.getBox(fc)
 
         fos.flush()
-        fc.close()
+        close()
+    }
+
+    override fun close() {
         fos.close()
     }
 
@@ -166,6 +177,7 @@ class MP4Builder {
     }
 
     private fun getTimescale(mp4Movie: Mp4Movie): Long {
+        if (clipDurationUs != null) return 90_000L
         var timescale: Long = 0
         if (mp4Movie.getTracks().isNotEmpty()) {
             timescale = mp4Movie.getTracks().iterator().next().getTimeScale().toLong()
@@ -195,7 +207,7 @@ class MP4Builder {
         var duration: Long = 0
 
         for (track in movie.getTracks()) {
-            val tracksDuration = track.getDuration() * movieTimeScale / track.getTimeScale()
+            val tracksDuration = track.movieDuration(movieTimeScale)
             if (tracksDuration > duration) {
                 duration = tracksDuration
             }
@@ -213,8 +225,14 @@ class MP4Builder {
         return movieBox
     }
 
+    private fun Track.delay(scale: Long) = (startOffsetUs * scale + 500_000L) / 1_000_000L
+
+    private fun Track.movieDuration(scale: Long) =
+        delay(scale) + getDuration() * scale / getTimeScale()
+
     private fun createTrackBox(track: Track, movie: Mp4Movie): TrackBox {
         val trackBox = TrackBox()
+        val scale = getTimescale(movie)
         val tkhd = TrackHeaderBox()
         tkhd.apply {
             isEnabled = true
@@ -227,7 +245,7 @@ class MP4Builder {
             }
             alternateGroup = 0
             creationTime = track.getCreationTime()
-            duration = track.getDuration() * getTimescale(movie) / track.getTimeScale()
+            duration = track.movieDuration(scale)
             height = track.getHeight().toDouble()
             width = track.getWidth().toDouble()
             layer = 0
@@ -236,6 +254,21 @@ class MP4Builder {
             volume = track.getVolume()
         }
         trackBox.addBox(tkhd)
+
+        // stts starts at zero for each track. An empty edit preserves the delay
+        // before the first packet without inserting silence or re-encoding AAC.
+        val delay = track.delay(scale)
+        if (delay > 0) {
+            val edits = EditListBox()
+            val mediaDuration = tkhd.duration - delay
+            // isoparser 1.0.6 casts version-0 segment durations to signed Int.
+            if (delay > Int.MAX_VALUE || mediaDuration > Int.MAX_VALUE) edits.version = 1
+            edits.entries = listOf(
+                EditListBox.Entry(edits, delay, -1L, 1.0),
+                EditListBox.Entry(edits, mediaDuration, 0L, 1.0)
+            )
+            trackBox.addBox(EditBox().apply { addBox(edits) })
+        }
 
         val mdia = MediaBox()
         trackBox.addBox(mdia)

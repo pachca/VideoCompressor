@@ -69,8 +69,11 @@ class Mp4Movie {
         track.addSample(offset, bufferInfo)
     }
 
-    fun addTrack(mediaFormat: MediaFormat, isAudio: Boolean): Int {
-        tracks.add(Track(tracks.size, mediaFormat, isAudio))
+    fun addTrack(mediaFormat: MediaFormat, isAudio: Boolean): Int =
+        addTrack(mediaFormat, isAudio, isTrimmed = false)
+
+    internal fun addTrack(mediaFormat: MediaFormat, isAudio: Boolean, isTrimmed: Boolean): Int {
+        tracks.add(Track(tracks.size, mediaFormat, isAudio, isTrimmed))
         return tracks.size - 1
     }
 }
