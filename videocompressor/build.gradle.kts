@@ -10,6 +10,7 @@ android {
     defaultConfig {
         minSdk = 21
         targetSdk = 35
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
@@ -40,4 +41,5 @@ dependencies {
     implementation("com.googlecode.mp4parser:isoparser:1.0.6")
 
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.5.0")
 }

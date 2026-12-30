@@ -192,7 +192,8 @@ class CompressionSettings private constructor(
         /**
          * Compresses the interval from [startMs] (inclusive) to [endMs] (exclusive).
          * A missing end or an end beyond the video duration means the end of the video.
-         * Audio is copied at packet boundaries. Requires compression.
+         * Audio is trimmed at PCM sample boundaries and re-encoded as AAC-LC.
+         * Compression fails if accurate audio trimming is unavailable.
          */
         fun setTrimRange(startMs: Long = 0, endMs: Long? = null) = apply {
             trimRange = TrimRange(startMs, endMs)

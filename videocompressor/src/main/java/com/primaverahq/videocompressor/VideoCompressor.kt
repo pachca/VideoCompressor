@@ -40,6 +40,7 @@ import com.primaverahq.videocompressor.utils.CompressorUtils.setUpMP4Movie
 import com.primaverahq.videocompressor.utils.FastStartOptimizer
 import com.primaverahq.videocompressor.utils.FrameLimiter
 import com.primaverahq.videocompressor.utils.getIntegerCompat
+import com.primaverahq.videocompressor.video.AudioTrimmer
 import com.primaverahq.videocompressor.video.InputSurface
 import com.primaverahq.videocompressor.video.MP4Builder
 import com.primaverahq.videocompressor.video.OutputSurface
@@ -445,9 +446,16 @@ class VideoCompressor private constructor(private val input: File) {
         if (audioIndex >= 0) {
             extractor.selectTrack(audioIndex)
             val audioFormat = extractor.getTrackFormat(audioIndex)
+            if (clip != null) {
+                try {
+                    AudioTrimmer(audioFormat, clip, mediaMuxer).transcode(extractor, audioIndex)
+                } finally {
+                    extractor.unselectTrack(audioIndex)
+                }
+                return
+            }
             var muxerTrackIndex = -1
-            val startUs = clip?.startUs ?: 0L
-            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             var maxBufferSize = audioFormat.getIntegerCompat(MediaFormat.KEY_MAX_INPUT_SIZE, 0)
             val bufferInfo = MediaCodec.BufferInfo()
 
@@ -467,18 +475,14 @@ class VideoCompressor private constructor(private val input: File) {
             while (extractor.sampleTrackIndex == audioIndex) {
                 context.ensureActive()
                 val timeUs = extractor.sampleTime
-                if (clip != null && timeUs >= clip.endUs) break
-                if (clip == null || timeUs >= startUs) {
-                    buffer.clear()
-                    val size = extractor.readSampleData(buffer, 0)
-                    if (size < 0) break
-                    // A clip may end before the first audio packet.
-                    if (muxerTrackIndex < 0) {
-                        muxerTrackIndex = mediaMuxer.addTrack(audioFormat, true)
-                    }
-                    bufferInfo.set(0, size, timeUs - startUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
-                    mediaMuxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo, true)
+                buffer.clear()
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                if (muxerTrackIndex < 0) {
+                    muxerTrackIndex = mediaMuxer.addTrack(audioFormat, true)
                 }
+                bufferInfo.set(0, size, timeUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                mediaMuxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo, true)
                 if (!extractor.advance()) break
             }
             extractor.unselectTrack(audioIndex)
