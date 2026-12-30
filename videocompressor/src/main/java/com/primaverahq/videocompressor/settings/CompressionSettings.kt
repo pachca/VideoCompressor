@@ -1,7 +1,7 @@
 package com.primaverahq.videocompressor.settings
 
 import android.util.Size
-import java.util.Base64
+import com.primaverahq.videocompressor.utils.TrimRange
 
 /**
  * Configuration settings for video processing operations.
@@ -37,7 +37,8 @@ class CompressionSettings private constructor(
     val allowSizeAdjustments: Boolean,
     val encoderSelectionMode: EncoderSelectionMode,
     val fastStartOnly: Boolean,
-    val maxFrameRate: Int?
+    val maxFrameRate: Int?,
+    internal val trimRange: TrimRange?
 ) {
 
     @Deprecated(
@@ -67,6 +68,7 @@ class CompressionSettings private constructor(
         private var encoderSelectionMode: EncoderSelectionMode = EncoderSelectionMode.DEFAULT
         private var fastStartOnly: Boolean = false
         private var maxFrameRate: Int? = null
+        private var trimRange: TrimRange? = null
 
         /**
          * Sets the target dimensions for the compressed video.
@@ -188,12 +190,24 @@ class CompressionSettings private constructor(
         }
 
         /**
+         * Compresses the interval from [startMs] (inclusive) to [endMs] (exclusive).
+         * A missing end or an end beyond the video duration means the end of the video.
+         * Audio is copied at packet boundaries. Requires compression.
+         */
+        fun setTrimRange(startMs: Long = 0, endMs: Long? = null) = apply {
+            trimRange = TrimRange(startMs, endMs)
+        }
+
+        /**
          * Builds the [CompressionSettings] instance.
          *
          * @return The immutable compression settings
          * @throws IllegalArgumentException if required parameters are not set
          */
         fun build(): CompressionSettings {
+            require(!fastStartOnly || trimRange == null) {
+                "Trimming cannot be combined with fast-start-only processing"
+            }
             if (!fastStartOnly) {
                 requireNotNull(width) { "Width must be set" }
                 requireNotNull(height) { "Height must be set" }
@@ -207,7 +221,8 @@ class CompressionSettings private constructor(
                 allowSizeAdjustments = allowSizeAdjustments,
                 encoderSelectionMode = encoderSelectionMode,
                 fastStartOnly = fastStartOnly,
-                maxFrameRate = maxFrameRate
+                maxFrameRate = maxFrameRate,
+                trimRange = trimRange
             )
         }
     }

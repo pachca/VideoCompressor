@@ -33,6 +33,7 @@ import android.util.Log
 import com.primaverahq.videocompressor.data.Metadata
 import com.primaverahq.videocompressor.settings.CompressionSettings
 import com.primaverahq.videocompressor.settings.EncoderSelectionMode
+import com.primaverahq.videocompressor.utils.ClipTimeline
 import com.primaverahq.videocompressor.utils.CompressorUtils
 import com.primaverahq.videocompressor.utils.CompressorUtils.findTrack
 import com.primaverahq.videocompressor.utils.CompressorUtils.setUpMP4Movie
@@ -56,28 +57,32 @@ class VideoCompressor private constructor(private val input: File) {
     private suspend fun compress(
         context: Context,
         settings: CompressionSettings,
-        output: File
-    ) = runAsResult {
+        output: File,
+        durationMs: Long?
+    ) = withContext(Dispatchers.IO) {
         require(input.canonicalFile != output.canonicalFile) {
             "Input and output files must be different"
         }
         if (settings.fastStartOnly) {
-            withContext(Dispatchers.IO) {
-                FastStartOptimizer.optimize(input, output)
-            }
-            return@runAsResult
+            FastStartOptimizer.optimize(input, output)
+            return@withContext
         }
-
-        val cache = File(context.cacheDir, input.name)
 
         val encoders = selectEncoders(settings.encoderSelectionMode)
 
         val errors = encoders.associate { name ->
+            ensureActive()
             try {
-                attemptCompression(settings, name, cache)
-                processOutputFile(settings, cache, output)
+                val cache = File.createTempFile("compress-", ".mp4", context.cacheDir)
+                try {
+                    attemptCompression(settings, name, cache, durationMs)
+                    ensureActive()
+                    processOutputFile(settings, cache, output)
+                } finally {
+                    cache.delete()
+                }
 
-                return@runAsResult
+                return@withContext
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -106,22 +111,26 @@ class VideoCompressor private constructor(private val input: File) {
     private suspend fun attemptCompression(
         settings: CompressionSettings,
         codecName: String,
-        cache: File
+        cache: File,
+        durationMs: Long?
     ) {
-        val extractor = MediaExtractor().apply {
-            setDataSource(input.absolutePath, null)
-        }
-
-        val mediaMuxer = MP4Builder().createMovie(setUpMP4Movie(0, cache))
-
+        val extractor = MediaExtractor()
         try {
-            processVideo(codecName, settings, extractor, mediaMuxer)
-            processAudio(extractor, mediaMuxer)
+            extractor.setDataSource(input.absolutePath, null)
+            val videoIndex = findTrack(extractor, isVideo = true)
+            val clip = settings.trimRange?.let { range ->
+                val inputFormat = extractor.getTrackFormat(videoIndex)
+                val durationUs = if (inputFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                    inputFormat.getLong(MediaFormat.KEY_DURATION)
+                } else 0L
+                range.resolve(durationUs.takeIf { it > 0 } ?: (durationMs ?: 0L) * 1000)
+            }
 
-            mediaMuxer.finishMovie()
-        } catch (e: Exception) {
-            cache.delete()
-            throw e
+            MP4Builder(clip?.durationUs).createMovie(setUpMP4Movie(0, cache)).use { mediaMuxer ->
+                processVideo(codecName, settings, extractor, mediaMuxer, videoIndex, clip)
+                processAudio(extractor, mediaMuxer, clip)
+                mediaMuxer.finishMovie()
+            }
         } finally {
             extractor.release()
         }
@@ -132,20 +141,21 @@ class VideoCompressor private constructor(private val input: File) {
         codecName: String?,
         settings: CompressionSettings,
         extractor: MediaExtractor,
-        mediaMuxer: MP4Builder
+        mediaMuxer: MP4Builder,
+        videoIndex: Int,
+        clip: ClipTimeline?
     ) = withContext(Dispatchers.Default) {
-        val videoIndex = findTrack(extractor, isVideo = true)
-
         extractor.selectTrack(videoIndex)
-        extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        val startUs = clip?.startUs ?: 0L
+        extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
         val inputFormat = extractor.getTrackFormat(videoIndex)
 
-        val frameLimiter = settings.maxFrameRate?.let { frameRate ->
-            val timestamps = readTimestamps(extractor)
-            extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            FrameLimiter(timestamps, frameRate)
-        }
+        val frameLimiter = if (settings.maxFrameRate != null || clip != null) {
+            val timestamps = readTimestamps(extractor, clip, settings.maxFrameRate != null)
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            settings.maxFrameRate?.let { FrameLimiter(timestamps, it) }
+        } else null
 
         val bufferInfo = MediaCodec.BufferInfo()
 
@@ -164,6 +174,8 @@ class VideoCompressor private constructor(private val input: File) {
             decoder.start()
 
             var inputDone = false
+            var reachedEnd = false
+            var decoderDone = false
             var outputDone = false
 
             var videoTrackIndex = -5
@@ -174,7 +186,7 @@ class VideoCompressor private constructor(private val input: File) {
 
                     val index = extractor.sampleTrackIndex
 
-                    if (index == videoIndex) {
+                    if (index == videoIndex && !reachedEnd) {
                         val inputBufferIndex =
                             decoder.dequeueInputBuffer(MEDIACODEC_TIMEOUT_DEFAULT)
                         if (inputBufferIndex >= 0) {
@@ -208,7 +220,7 @@ class VideoCompressor private constructor(private val input: File) {
                             }
                         }
 
-                    } else if (index == -1) { //end of file
+                    } else if (index == -1 || reachedEnd) {
                         val inputBufferIndex =
                             decoder.dequeueInputBuffer(MEDIACODEC_TIMEOUT_DEFAULT)
                         if (inputBufferIndex >= 0) {
@@ -224,7 +236,7 @@ class VideoCompressor private constructor(private val input: File) {
                     }
                 }
 
-                var decoderOutputAvailable = true
+                var decoderOutputAvailable = !decoderDone
                 var encoderOutputAvailable = true
 
                 loop@ while (decoderOutputAvailable || encoderOutputAvailable) {
@@ -274,6 +286,7 @@ class VideoCompressor private constructor(private val input: File) {
                         }
                     }
                     if (encoderStatus != MediaCodec.INFO_TRY_AGAIN_LATER) continue@loop
+                    if (decoderDone) break@loop
 
                     //Decoder
                     val decoderStatus =
@@ -294,15 +307,24 @@ class VideoCompressor private constructor(private val input: File) {
                             throw RuntimeException("unexpected result from decoder.dequeueOutputBuffer: $decoderStatus")
 
                         else -> {
-                            val doRender = bufferInfo.size != 0 &&
-                                frameLimiter?.shouldKeep(bufferInfo.presentationTimeUs) != false
+                            // A reference frame past the cut can precede in-range B-frames
+                            // on input. Only decoded presentation times tell us when to stop.
+                            val sourceUs = bufferInfo.presentationTimeUs
+                            if (clip != null && bufferInfo.size != 0 && sourceUs >= clip.endUs) {
+                                reachedEnd = true
+                            }
+                            val outputUs = if (clip == null) sourceUs else clip.videoTimeUs(sourceUs)
+                            val renderUs = outputUs?.takeIf {
+                                bufferInfo.size != 0 && frameLimiter?.shouldKeep(it) != false
+                            }
 
-                            decoder.releaseOutputBuffer(decoderStatus, doRender)
-                            if (doRender) {
+                            decoder.releaseOutputBuffer(decoderStatus, renderUs != null)
+                            if (renderUs != null) {
                                 var errorWait = false
                                 try {
                                     outputSurface.awaitNewImage()
                                 } catch (e: Exception) {
+                                    if (clip != null) throw e
                                     errorWait = true
                                     Log.e(
                                         "Compressor",
@@ -313,12 +335,13 @@ class VideoCompressor private constructor(private val input: File) {
                                 if (!errorWait) {
                                     outputSurface.drawImage()
 
-                                    inputSurface.setPresentationTime(bufferInfo.presentationTimeUs * 1000)
+                                    inputSurface.setPresentationTime(renderUs * 1000)
 
                                     inputSurface.swapBuffers()
                                 }
                             }
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                decoderDone = true
                                 decoderOutputAvailable = false
                                 encoder.signalEndOfInputStream()
                             }
@@ -338,30 +361,42 @@ class VideoCompressor private constructor(private val input: File) {
         extractor.unselectTrack(videoIndex)
     }
 
-    private suspend fun readTimestamps(extractor: MediaExtractor): LongArray {
+    private suspend fun readTimestamps(
+        extractor: MediaExtractor,
+        clip: ClipTimeline?,
+        collectForLimiter: Boolean
+    ): LongArray {
         val context = currentCoroutineContext()
         val timestamps = ArrayList<Long>()
+        val scanUntilUs = if (collectForLimiter) clip?.endUs else clip?.startUs
         while (true) {
             context.ensureActive()
+            // MP4 edit lists can put valid preroll frames before timestamp zero.
+            if (extractor.sampleTrackIndex == -1) break
             val timestamp = extractor.sampleTime
-            if (timestamp < 0) break
-            timestamps.add(timestamp)
+            clip?.observeFrame(timestamp)
+            // Scan to a sync point to include reordered samples near the cut.
+            if (scanUntilUs != null && timestamp >= scanUntilUs &&
+                extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0
+            ) break
+            if (collectForLimiter && (clip == null || timestamp in clip.startUs until clip.endUs)) {
+                timestamps.add(timestamp - (clip?.startUs ?: 0L))
+            }
             if (!extractor.advance()) break
         }
+        if (collectForLimiter && clip?.hasPrecedingFrame == true) timestamps.add(0L)
         return timestamps.toLongArray()
     }
 
-    private suspend fun processOutputFile(
+    private fun processOutputFile(
         settings: CompressionSettings,
         cache: File,
         output: File
-    ) = withContext(Dispatchers.IO) {
+    ) {
         if (settings.fastStart)
             FastStartOptimizer.optimize(cache, output)
         else
             cache.copyTo(output)
-
-        cache.delete()
     }
 
     private fun createVideoEncoder(
@@ -402,13 +437,17 @@ class VideoCompressor private constructor(private val input: File) {
 
     private suspend fun processAudio(
         extractor: MediaExtractor,
-        mediaMuxer: MP4Builder
-    ) = withContext(Dispatchers.IO) {
+        mediaMuxer: MP4Builder,
+        clip: ClipTimeline?
+    ) {
+        val context = currentCoroutineContext()
         val audioIndex = findTrack(extractor, isVideo = false)
         if (audioIndex >= 0) {
             extractor.selectTrack(audioIndex)
             val audioFormat = extractor.getTrackFormat(audioIndex)
-            val muxerTrackIndex = mediaMuxer.addTrack(audioFormat, true)
+            var muxerTrackIndex = -1
+            val startUs = clip?.startUs ?: 0L
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             var maxBufferSize = audioFormat.getIntegerCompat(MediaFormat.KEY_MAX_INPUT_SIZE, 0)
             val bufferInfo = MediaCodec.BufferInfo()
 
@@ -424,33 +463,23 @@ class VideoCompressor private constructor(private val input: File) {
                     buffer = ByteBuffer.allocateDirect(maxBufferSize)
                 }
             }
-            var inputDone = false
-            extractor.seekTo(0, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-            while (!inputDone) {
-                if (!isActive) {
-                    throw CancellationException()
-                }
-                val index = extractor.sampleTrackIndex
-                if (index == audioIndex) {
-                    bufferInfo.size = extractor.readSampleData(buffer, 0)
-
-                    if (bufferInfo.size >= 0) {
-                        bufferInfo.apply {
-                            presentationTimeUs = extractor.sampleTime
-                            offset = 0
-                            flags = MediaCodec.BUFFER_FLAG_KEY_FRAME
-                        }
-                        mediaMuxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo, true)
-                        extractor.advance()
-
-                    } else {
-                        bufferInfo.size = 0
-                        inputDone = true
+            while (extractor.sampleTrackIndex == audioIndex) {
+                context.ensureActive()
+                val timeUs = extractor.sampleTime
+                if (clip != null && timeUs >= clip.endUs) break
+                if (clip == null || timeUs >= startUs) {
+                    buffer.clear()
+                    val size = extractor.readSampleData(buffer, 0)
+                    if (size < 0) break
+                    // A clip may end before the first audio packet.
+                    if (muxerTrackIndex < 0) {
+                        muxerTrackIndex = mediaMuxer.addTrack(audioFormat, true)
                     }
-                } else if (index == -1) {
-                    inputDone = true
+                    bufferInfo.set(0, size, timeUs - startUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                    mediaMuxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo, true)
                 }
+                if (!extractor.advance()) break
             }
             extractor.unselectTrack(audioIndex)
         }
@@ -458,7 +487,14 @@ class VideoCompressor private constructor(private val input: File) {
 
     private fun decodeMetadata(): Metadata {
         val retriever = MediaMetadataRetriever()
+        return try {
+            readMetadata(retriever)
+        } finally {
+            retriever.release()
+        }
+    }
 
+    private fun readMetadata(retriever: MediaMetadataRetriever): Metadata {
         runCatching { retriever.setDataSource(input.absolutePath) }.getOrNull()
 
         val width = retriever
@@ -483,7 +519,9 @@ class VideoCompressor private constructor(private val input: File) {
             height = height,
             rotation = rotation,
             bitrate = bitrate,
-            isFastStartOptimized = FastStartOptimizer.isFastStartOptimized(input)
+            isFastStartOptimized = FastStartOptimizer.isFastStartOptimized(input),
+            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.takeIf { it > 0 }
         )
     }
 
@@ -525,7 +563,9 @@ class VideoCompressor private constructor(private val input: File) {
             val settings = onMetadataDecoded.invoke(decoder, metadata)
                 ?: return CompressionResult.Cancelled
 
-            return decoder.compress(context, settings, output)
+            return runAsResult {
+                decoder.compress(context, settings, output, metadata.durationMs)
+            }
         }
     }
 }

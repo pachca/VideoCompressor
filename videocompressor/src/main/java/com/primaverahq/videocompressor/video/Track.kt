@@ -36,7 +36,13 @@ import com.googlecode.mp4parser.boxes.mp4.objectdescriptors.SLConfigDescriptor
 import com.mp4parser.iso14496.part15.AvcConfigurationBox
 import java.util.*
 
-class Track(id: Int, format: MediaFormat, audio: Boolean) {
+class Track internal constructor(
+    id: Int,
+    format: MediaFormat,
+    audio: Boolean,
+    private val isTrimmed: Boolean
+) {
+    constructor(id: Int, format: MediaFormat, audio: Boolean) : this(id, format, audio, false)
 
     private var trackId: Long = 0
     private val samples = ArrayList<Sample>()
@@ -54,6 +60,8 @@ class Track(id: Int, format: MediaFormat, audio: Boolean) {
     private var samplingFrequencyIndexMap: Map<Int, Int> = HashMap()
     private var lastPresentationTimeUs: Long = 0
     private var first = true
+    internal var startOffsetUs = 0L
+        private set
 
     init {
         samplingFrequencyIndexMap = mapOf(
@@ -234,14 +242,33 @@ class Track(id: Int, format: MediaFormat, audio: Boolean) {
         if (syncSamples != null && isSyncFrame) {
             syncSamples?.add(samples.size)
         }
-        var delta = bufferInfo.presentationTimeUs - lastPresentationTimeUs
-        lastPresentationTimeUs = bufferInfo.presentationTimeUs
-        delta = (delta * timeScale + 500000L) / 1000000L
-        if (!first) {
+        if (first) {
+            if (isTrimmed) startOffsetUs = bufferInfo.presentationTimeUs
+        } else {
+            // Round absolute positions so rounding errors cannot accumulate over a clip.
+            val delta = if (isTrimmed) {
+                ticks(bufferInfo.presentationTimeUs - startOffsetUs) -
+                    ticks(lastPresentationTimeUs - startOffsetUs)
+            } else {
+                ticks(bufferInfo.presentationTimeUs - lastPresentationTimeUs)
+            }
             sampleDurations.add(sampleDurations.size - 1, delta)
             duration += delta
         }
+        lastPresentationTimeUs = bufferInfo.presentationTimeUs
         first = false
+    }
+
+    private fun ticks(timeUs: Long) = (timeUs * timeScale + 500_000L) / 1_000_000L
+
+    internal fun finishClip(durationUs: Long) {
+        check(samples.isNotEmpty()) { "No samples in the selected interval" }
+        val elapsed = duration - sampleDurations.last()
+        val remaining = (ticks(durationUs - startOffsetUs) - elapsed).coerceAtLeast(1L)
+        // A still picture can last the entire clip. Never stretch a short audio track.
+        val last = if (isAudio) minOf(remaining, sampleDurations.last()) else remaining
+        sampleDurations[sampleDurations.lastIndex] = last
+        duration = elapsed + last
     }
 
     fun getSamples(): ArrayList<Sample> = samples
@@ -297,10 +324,8 @@ class Track(id: Int, format: MediaFormat, audio: Boolean) {
     }
 
     private fun AudioSampleEntry.setup(format: MediaFormat): AudioSampleEntry = apply {
-        channelCount =
-            if (format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == 1) 2 else format.getInteger(
-                MediaFormat.KEY_CHANNEL_COUNT
-            )
+        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        channelCount = if (!isTrimmed && channels == 1) 2 else channels
         sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE).toLong()
         dataReferenceIndex = 1
         sampleSize = 16
