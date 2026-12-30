@@ -131,6 +131,10 @@ class MP4Builder internal constructor(private val clipDurationUs: Long?) : Close
     fun addTrack(mediaFormat: MediaFormat, isAudio: Boolean): Int =
         currentMp4Movie.addTrack(mediaFormat, isAudio, isTrimmed = clipDurationUs != null)
 
+    internal fun finishAudio(trackIndex: Int, frames: Long, priming: Long) {
+        currentMp4Movie.getTracks()[trackIndex].finishAudio(frames, priming)
+    }
+
     @Throws(Exception::class)
     fun finishMovie() {
         clipDurationUs?.let { duration ->
@@ -227,8 +231,14 @@ class MP4Builder internal constructor(private val clipDurationUs: Long?) : Close
 
     private fun Track.delay(scale: Long) = (startOffsetUs * scale + 500_000L) / 1_000_000L
 
-    private fun Track.movieDuration(scale: Long) =
-        delay(scale) + getDuration() * scale / getTimeScale()
+    private fun Track.movieDuration(scale: Long): Long {
+        val duration = delay(scale) + (getDuration() - primingFrames) * scale / getTimeScale()
+        // A cut can fall between PCM frames. Never extend the movie to the
+        // end of that last frame.
+        return if (isAudio() && clipDurationUs != null) {
+            minOf(duration, (clipDurationUs * scale + 500_000) / 1_000_000)
+        } else duration
+    }
 
     private fun createTrackBox(track: Track, movie: Mp4Movie): TrackBox {
         val trackBox = TrackBox()
@@ -255,18 +265,17 @@ class MP4Builder internal constructor(private val clipDurationUs: Long?) : Close
         }
         trackBox.addBox(tkhd)
 
-        // stts starts at zero for each track. An empty edit preserves the delay
-        // before the first packet without inserting silence or re-encoding AAC.
+        // Empty edits preserve late track starts. Media time is in track ticks.
         val delay = track.delay(scale)
-        if (delay > 0) {
+        if (delay > 0 || track.primingFrames > 0) {
             val edits = EditListBox()
             val mediaDuration = tkhd.duration - delay
             // isoparser 1.0.6 casts version-0 segment durations to signed Int.
             if (delay > Int.MAX_VALUE || mediaDuration > Int.MAX_VALUE) edits.version = 1
-            edits.entries = listOf(
-                EditListBox.Entry(edits, delay, -1L, 1.0),
-                EditListBox.Entry(edits, mediaDuration, 0L, 1.0)
-            )
+            edits.entries = buildList {
+                if (delay > 0) add(EditListBox.Entry(edits, delay, -1L, 1.0))
+                add(EditListBox.Entry(edits, mediaDuration, track.primingFrames, 1.0))
+            }
             trackBox.addBox(EditBox().apply { addBox(edits) })
         }
 

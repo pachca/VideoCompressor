@@ -90,8 +90,22 @@ Omit `startMs` to start at zero, or omit `endMs` to keep the rest of the video.
 If `endMs` exceeds the video duration, the clip ends with the video.
 `metadata.durationMs` reports the input duration when available, or `null` otherwise.
 
-Audio is copied at packet boundaries. Trimming works with `setFastStart(true)`
-and cannot be combined with `setFastStartOnly(true)`.
+When trimming, the compressor decodes audio and sends only PCM frames whose start
+times fall in the selected interval to a new AAC-LC encoder. It encodes video once.
+Without a trim range, audio packets are still copied. Trimming works with
+`setFastStart(true)` and cannot be combined with `setFastStartOnly(true)`.
+
+Audio timing is accurate to one PCM frame (about 23 µs at 44.1 kHz) and MP4 movie
+timing to one 90 kHz tick. Raw AAC decoders that ignore MP4 timing may also return
+encoder priming and up to 1023 padding frames. These are generated during encoding.
+Trimming supports mono and stereo at standard AAC rates from 8 to 48 kHz with
+compatible Android codecs. Unsupported formats, discontinuous timestamps, or an
+unknown encoder delay produce `CompressionResult.Error`.
+
+To run the audio boundary regression, connect one Android device or emulator and run
+`python3 videocompressor/src/androidTest/audio_trim.py` from the repository root.
+It uses `adb`, FFmpeg (with libx264), and `ffprobe` to check the encoded packets,
+decode the full AAC stream without MP4 edits, and compare audio and video timing.
 
 ### Frame rate limit
 

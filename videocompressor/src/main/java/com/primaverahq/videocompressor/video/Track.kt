@@ -62,6 +62,8 @@ class Track internal constructor(
     private var first = true
     internal var startOffsetUs = 0L
         private set
+    internal var primingFrames = 0L
+        private set
 
     init {
         samplingFrequencyIndexMap = mapOf(
@@ -261,12 +263,21 @@ class Track internal constructor(
 
     private fun ticks(timeUs: Long) = (timeUs * timeScale + 500_000L) / 1_000_000L
 
+    internal fun finishAudio(frames: Long, priming: Long) {
+        // The edit skips encoder priming; the last stts entry excludes zero padding.
+        val padding = duration - priming - frames
+        check(padding in 0 until sampleDurations.last()) { "Unexpected AAC encoder output length" }
+        primingFrames = priming
+        sampleDurations[sampleDurations.lastIndex] -= padding
+        duration -= padding
+    }
+
     internal fun finishClip(durationUs: Long) {
         check(samples.isNotEmpty()) { "No samples in the selected interval" }
+        if (isAudio) return
         val elapsed = duration - sampleDurations.last()
-        val remaining = (ticks(durationUs - startOffsetUs) - elapsed).coerceAtLeast(1L)
-        // A still picture can last the entire clip. Never stretch a short audio track.
-        val last = if (isAudio) minOf(remaining, sampleDurations.last()) else remaining
+        // A still picture can last the entire clip.
+        val last = (ticks(durationUs - startOffsetUs) - elapsed).coerceAtLeast(1L)
         sampleDurations[sampleDurations.lastIndex] = last
         duration = elapsed + last
     }
